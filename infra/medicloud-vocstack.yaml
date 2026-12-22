@@ -1,0 +1,408 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'MediCloud - Arquitetura Serverless (MVP AWS re/Start)'
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: 'E-mail que recebera as notificacoes do SNS com a Pre-signed URL do laudo'
+
+Resources:
+  # 1. Tabela no DynamoDB (On-Demand + PITR para recuperacao)
+  ExamesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: medicloud-exames
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: protocolo
+          AttributeType: S
+      KeySchema:
+        - AttributeName: protocolo
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Project
+          Value: MediCloud
+        - Key: Env
+          Value: MVP
+
+  # 2. Topico SNS + Assinatura de E-mail
+  LaudosTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: medicloud-laudos-notificacoes
+
+  LaudosEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref LaudosTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # 3. Lambdas (Python 3.12) usando a LabRole dinamica do Vocareum
+  CriarSolicitacaoFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fn-criar-solicitacao
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Sub 'arn:aws:iam::${AWS::AccountId}:role/LabRole'
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ExamesTable
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import uuid
+          from datetime import datetime, timezone
+          import boto3
+
+          dynamodb = boto3.resource('dynamodb')
+          table = dynamodb.Table(os.environ['TABLE_NAME'])
+
+          def lambda_handler(event, context):
+              try:
+                  body = json.loads(event.get('body') or '{}')
+                  paciente = body.get('paciente', 'Paciente Demo')
+                  exame = body.get('exame', 'Exame Laboratorial')
+                  protocolo = body.get('protocolo') or f"EX-{datetime.now().strftime('%Y%m%d')}-{str(uuid.uuid4())[:6].upper()}"
+                  criado_em = datetime.now(timezone.utc).isoformat()
+
+                  item = {
+                      'protocolo': protocolo,
+                      'paciente': paciente,
+                      'exame': exame,
+                      'status': 'EM ANALISE',
+                      'criado_em': criado_em
+                  }
+                  table.put_item(Item=item)
+
+                  return {
+                      'statusCode': 201,
+                      'headers': {'Content-Type': 'application/json'},
+                      'body': json.dumps({
+                          'mensagem': 'Solicitacao criada com sucesso',
+                          'dados': item
+                      })
+                  }
+              except Exception as e:
+                  return {
+                      'statusCode': 500,
+                      'headers': {'Content-Type': 'application/json'},
+                      'body': json.dumps({'erro': str(e)})
+                  }
+
+  ConsultarStatusFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fn-consultar-status
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Sub 'arn:aws:iam::${AWS::AccountId}:role/LabRole'
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ExamesTable
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import boto3
+
+          dynamodb = boto3.resource('dynamodb')
+          table = dynamodb.Table(os.environ['TABLE_NAME'])
+
+          def lambda_handler(event, context):
+              try:
+                  path_params = event.get('pathParameters') or {}
+                  protocolo = path_params.get('protocolo')
+                  if not protocolo:
+                      return {
+                          'statusCode': 400,
+                          'headers': {'Content-Type': 'application/json'},
+                          'body': json.dumps({'erro': 'Protocolo obrigatorio'})
+                      }
+
+                  resp = table.get_item(Key={'protocolo': protocolo})
+                  item = resp.get('Item')
+                  if not item:
+                      return {
+                          'statusCode': 404,
+                          'headers': {'Content-Type': 'application/json'},
+                          'body': json.dumps({'erro': 'Protocolo nao encontrado'})
+                      }
+
+                  return {
+                      'statusCode': 200,
+                      'headers': {'Content-Type': 'application/json'},
+                      'body': json.dumps(item)
+                  }
+              except Exception as e:
+                  return {
+                      'statusCode': 500,
+                      'headers': {'Content-Type': 'application/json'},
+                      'body': json.dumps({'erro': str(e)})
+                  }
+
+  ProcessarLaudoFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fn-processar-laudo
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Sub 'arn:aws:iam::${AWS::AccountId}:role/LabRole'
+      Timeout: 15
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ExamesTable
+          TOPIC_ARN: !Ref LaudosTopic
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import urllib.parse
+          from datetime import datetime, timezone
+          import boto3
+
+          dynamodb = boto3.resource('dynamodb')
+          table = dynamodb.Table(os.environ['TABLE_NAME'])
+          s3 = boto3.client('s3')
+          sns = boto3.client('sns')
+          TOPIC_ARN = os.environ['TOPIC_ARN']
+
+          def lambda_handler(event, context):
+              for record in event.get('Records', []):
+                  bucket = record['s3']['bucket']['name']
+                  key = urllib.parse.unquote_plus(record['s3']['object']['key'])
+                  filename = key.split('/')[-1]
+                  protocolo = filename.rsplit('.', 1)[0]
+                  atualizado_em = datetime.now(timezone.utc).isoformat()
+
+                  presigned_url = s3.generate_presigned_url(
+                      'get_object',
+                      Params={'Bucket': bucket, 'Key': key},
+                      ExpiresIn=900
+                  )
+
+                  table.update_item(
+                      Key={'protocolo': protocolo},
+                      UpdateExpression='SET #s = :status, arquivo_s3 = :key, atualizado_em = :data',
+                      ExpressionAttributeNames={'#s': 'status'},
+                      ExpressionAttributeValues={
+                          ':status': 'DISPONIVEL',
+                          ':key': key,
+                          ':data': atualizado_em
+                      }
+                  )
+
+                  mensagem = (
+                      f"Olá!\n\n"
+                      f"O laudo referente ao protocolo {protocolo} já está disponível.\n\n"
+                      f"Acesse com seguranca pelo link temporário (valido por 15 minutos):\n"
+                      f"{presigned_url}\n\n"
+                      f"Atenciosamente,\nEquipe MediCloud."
+                  )
+
+                  sns.publish(
+                      TopicArn=TOPIC_ARN,
+                      Subject=f"MediCloud: Laudo {protocolo} disponivel",
+                      Message=mensagem
+                  )
+
+              return {'statusCode': 200, 'body': json.dumps('Processado com sucesso')}
+
+  # 4. Permissao para o S3 invocar a Lambda
+  S3InvokeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ProcessarLaudoFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub 'arn:aws:s3:::medicloud-laudos-${AWS::AccountId}-${AWS::Region}'
+
+  # 5. Bucket S3 Privado + Versionamento + Lifecycle + Gatilho
+  LaudosBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: S3InvokeLambdaPermission
+    Properties:
+      BucketName: !Sub 'medicloud-laudos-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArquivarLaudosAntigos
+            Status: Enabled
+            Prefix: laudos/
+            Transitions:
+              - StorageClass: GLACIER_IR
+                TransitionInDays: 90
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: laudos/
+            Function: !GetAtt ProcessarLaudoFunction.Arn
+      Tags:
+        - Key: Project
+          Value: MediCloud
+        - Key: Env
+          Value: MVP
+
+ # 6. Lambda Function URLs
+  CriarSolicitacaoUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt CriarSolicitacaoFunction.Arn
+      AuthType: NONE
+      Cors:
+        AllowOrigins: ['*']
+        AllowMethods: ['POST']
+        AllowHeaders: ['Content-Type']
+
+  CriarSolicitacaoUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CriarSolicitacaoFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+  
+  CriarSolicitacaoInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CriarSolicitacaoFunction
+      Action: lambda:InvokeFunction
+      Principal: '*'
+
+  ConsultarStatusUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt ConsultarStatusFunction.Arn
+      AuthType: NONE
+      Cors:
+        AllowOrigins: ['*']
+        AllowMethods: ['GET']
+        AllowHeaders: ['Content-Type']
+
+  ConsultarStatusInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ConsultarStatusFunction
+      Action: lambda:InvokeFunction
+      Principal: '*'
+
+  ConsultarStatusUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ConsultarStatusFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+# 7. Observabilidade: CloudWatch Dashboard e Alarme
+  MediCloudDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: MediCloud-Laudos-Overview
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Invocacoes Lambda (Total)",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "fn-criar-solicitacao" ],
+                  [ ".", ".", ".", "fn-consultar-status" ],
+                  [ ".", ".", ".", "fn-processar-laudo" ]
+                ],
+                "period": 60,
+                "stat": "Sum"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 8, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Erros Lambda",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  [ "AWS/Lambda", "Errors", "FunctionName", "fn-criar-solicitacao" ],
+                  [ ".", ".", ".", "fn-consultar-status" ],
+                  [ ".", ".", ".", "fn-processar-laudo" ]
+                ],
+                "period": 60,
+                "stat": "Sum"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 16, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Duracao Media Lambda (ms)",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  [ "AWS/Lambda", "Duration", "FunctionName", "fn-criar-solicitacao" ],
+                  [ ".", ".", ".", "fn-consultar-status" ],
+                  [ ".", ".", ".", "fn-processar-laudo" ]
+                ],
+                "period": 60,
+                "stat": "Average"
+              }
+            }
+          ]
+        }
+
+  ProcessarLaudoErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: MediCloud-Erro-ProcessarLaudo
+      AlarmDescription: 'Dispara alerta se houver 1 ou mais erros na Lambda fn-processar-laudo'
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessarLaudoFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref LaudosTopic
+
+Outputs:
+  CriarSolicitacaoUrl:
+    Description: 'URL HTTPS para criar solicitacao (POST)'
+    Value: !GetAtt CriarSolicitacaoUrl.FunctionUrl
+  ConsultarStatusUrl:
+    Description: 'URL HTTPS para consultar status (GET)'
+    Value: !GetAtt ConsultarStatusUrl.FunctionUrl
+  BucketName:
+    Description: 'Nome do Bucket S3 privado para upload dos laudos'
+    Value: !Ref LaudosBucket
+  TableName:
+    Description: 'Nome da tabela DynamoDB'
+    Value: !Ref ExamesTable
+  TopicArn:
+    Description: 'ARN do topico SNS'
+    Value: !Ref LaudosTopic

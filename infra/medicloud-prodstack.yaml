@@ -315,6 +315,102 @@ Resources:
       Principal: '*'
       FunctionUrlAuthType: NONE
 
+# 7. Observabilidade: CloudWatch Dashboard e Alarme
+  MediCloudDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: MediCloud-Laudos-Overview
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Invocacoes Lambda (Total)",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "fn-criar-solicitacao" ],
+                  [ ".", ".", ".", "fn-consultar-status" ],
+                  [ ".", ".", ".", "fn-processar-laudo" ]
+                ],
+                "period": 60,
+                "stat": "Sum"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 8, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Erros Lambda",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  [ "AWS/Lambda", "Errors", "FunctionName", "fn-criar-solicitacao" ],
+                  [ ".", ".", ".", "fn-consultar-status" ],
+                  [ ".", ".", ".", "fn-processar-laudo" ]
+                ],
+                "period": 60,
+                "stat": "Sum"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 16, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Duracao Media Lambda (ms)",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  [ "AWS/Lambda", "Duration", "FunctionName", "fn-criar-solicitacao" ],
+                  [ ".", ".", ".", "fn-consultar-status" ],
+                  [ ".", ".", ".", "fn-processar-laudo" ]
+                ],
+                "period": 60,
+                "stat": "Average"
+              }
+            }
+          ]
+        }
+
+  ProcessarLaudoErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: MediCloud-Erro-ProcessarLaudo
+      AlarmDescription: 'Dispara alerta se houver 1 ou mais erros na Lambda fn-processar-laudo'
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessarLaudoFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref LaudosTopic
+
+# Config AWS Budgets (Limite US$ 5.00/mês)
+  MediCloudMonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: MediCloud-Orcamento-Mensal
+        BudgetLimit:
+          Amount: 5
+          Unit: USD
+        TimeUnit: MONTHLY
+        BudgetType: COST
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref NotificationEmail
+
 Outputs:
   CriarSolicitacaoUrl:
     Description: 'URL HTTPS para criar solicitacao (POST)'
