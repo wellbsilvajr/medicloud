@@ -2,7 +2,7 @@
 
 #### Automação e repositório de laudos
 
-v0.20.1
+v0.21.1
 
 
 
@@ -26,40 +26,44 @@ Modernizamos o fluxo de solicitação de exames e entrega segura de laudos em PD
 * Requisições HTTPS via **AWS Lambda Function URLs**.
 * Persistência no **Amazon DynamoDB** (On-Demand + PITR).
 * Armazenamento de laudos PDF em bucket privado do **Amazon S3** com versionamento e lifecycle para o **Glacier Instant Retrieval** após 90 dias.
-* Automação por evento (*s3:ObjectCreated:\** no diretório *laudos/* dispara *fn-processar-laudo*.
-* Entrega de laudos: a Lambda atualiza o status para *DISPONIVEL*, gera uma **Pre-signed URL** válida por 15 minutos e envia por e-mail via **Amazon SNS**.
+* Automação por evento (*s3:ObjectCreated:\** no diretório *laudos/* dispara *fn-processar-laudo*).
+* Entrega de laudos: a Lambda atualiza o status para *DISPONIVEL* e envia um link para obtenção do laudo por e-mail via **Amazon SNS**.
 * Dashboard no **Amazon CloudWatch** com métricas de invocações, erros e duração + alarme ligado ao SNS.
 * Infraestrutura provisionada via **AWS CloudFormation**.
+* Front-end SPA para testes do lado do funcionário (Criação de solicitações e envio de laudos) + lado do cliente (Consulta de status e obtenção do laudo quando disponível).
 
 
-
-> Nota de ambiente (Sandbox Vocareum): no laboratório acadêmico, as ações **apigateway:POST** e **budgets:ModifyBudget** são restritas pela política da conta. Por isso, o MVP utiliza **Lambda Function URLs** para contornar a restrição do **API Gateway** no ambiente sandbox, havendo menor latência e custo. O controle do **AWS Budgets** é entregue somente no arquivo YAML para produção, limitando a US$ 5.00 por mês.
+> Nota de ambiente (Sandbox Vocareum): no laboratório acadêmico, o API Gateway e algumas ações do Budgets são restritas pela política da conta. Por isso, o MVP utiliza **Lambda Function URLs** para contornar a restrição do **API Gateway** no ambiente sandbox, havendo menor latência e custo. Quanto ao controle do **AWS Budgets**, ele somente é entregue em ambientes de homologação reais da AWS. A configuração sugerida é de controle orçamentário limitando a US$ 5.00 por mês.
 
 
 
 ##### **Estrutura do Repositório**
 
-* */infra* — Templates do CloudFormation em YAML (Produção e Vocareum Lab)
-* */src* — Funções Lambda em Python 3.12
-* */docs* — Levantamento de requisitos (RF/RNF) e evidências.
+* */infra* — Template do CloudFormation em YAML (Sem o Budgets, devido às limitações do Vocareum Lab).
+* */docs* — Levantamento de requisitos funcionais e não funcionais (Documentação em análise de conformidade).
+* */docs/prints* — Evidências de FinOps e demonstração de funcionamento (Em breve).
 
 
 
 ##### **Como Implantar**
 
 1. Acesse o **AWS CloudFormation** na região desejada.
-2. Faça upload do arquivo infra/medicloud-prodstack.yaml.
+2. Faça upload do arquivo infra/medicloud-vocstack.yaml.
 3. Informe o nome da pilha (medicloud-laudos) e um e-mail de notificação válido.
 4. Confirme a inscrição no e-mail enviado pelo **Amazon SNS**.
 5. Utilize as URLs exibidas na aba **Outputs** e o nome do bucket para testar e começar a utilizar.
+Dica: Você pode poupar testes mais técnicos usando o link da chave "FrontendWebsiteUrl" em Outputs, após subir a stack.
 
 
 
-##### **Notas da versão** - v0.20.1
+##### **Notas da versão** - v0.21.1
 
 
 
-* Template *medicloud-vocstack.yaml* movido para o diretório */infra*
-* Novo template *medicloud-prodstack.yaml* criado para produção sem as restrições do lab acadêmico (Vocareum Sandbox)
-* Alarme do AWS Budgets configurado no template de produção (*medicloud-prodstack.yaml*). 
+* CORS com regras para PUT e GET no bucket LaudosBucket no S3.
+* Adição de um Front-end SPA para simular o lado do funcionário (Criação de solicitação e envio de laudos) e lado do cliente (Consulta de status e obtenção do laudo).
+* Solicitação de senha (Três últimos dígitos do CPF) do cliente para obter o laudo.
+* Template *medicloud-prodstack.yaml* removido para evitar inconsistências e redundâncias.
+###### **— Correções de erros** 
+* "ValidationException" na função **fn-processar-laudo**: A lambda era disparada com a invocação de um objeto vazio na criação do diretório "laudos/" no S3, disparando o Lambda que, por sua vez, rejeitava a chave primpária por estar vazia.
 
