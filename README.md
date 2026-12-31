@@ -2,7 +2,7 @@
 
 #### Automação e repositório de laudos
 
-v0.21.1
+v0.22.2
 
 
 
@@ -30,10 +30,10 @@ Modernizamos o fluxo de solicitação de exames e entrega segura de laudos em PD
 * Entrega de laudos: a Lambda atualiza o status para *DISPONIVEL* e envia um link para obtenção do laudo por e-mail via **Amazon SNS**.
 * Dashboard no **Amazon CloudWatch** com métricas de invocações, erros e duração + alarme ligado ao SNS.
 * Infraestrutura provisionada via **AWS CloudFormation**.
-* Front-end SPA para testes do lado do funcionário (Criação de solicitações e envio de laudos) + lado do cliente (Consulta de status e obtenção do laudo quando disponível).
+* Front-end SPA para testes do lado do funcionário (Criação de solicitações e envio de laudos) + Página isolada do paciente (Consulta de status e obtenção do laudo quando disponível).
 
 
-> Nota de ambiente (Sandbox Vocareum): no laboratório acadêmico, o API Gateway e algumas ações do Budgets são restritas pela política da conta. Por isso, o MVP utiliza **Lambda Function URLs** para contornar a restrição do **API Gateway** no ambiente sandbox, havendo menor latência e custo. Quanto ao controle do **AWS Budgets**, ele somente é entregue em ambientes de homologação reais da AWS. A configuração sugerida é de controle orçamentário limitando a US$ 5.00 por mês.
+> Nota de ambiente (Sandbox Vocareum): no laboratório acadêmico, o API Gateway e algumas ações do Budgets são restritas pela política da conta. Por isso, o MVP utiliza **Funções Lambdas** para contornar a restrição do **API Gateway** no ambiente sandbox, havendo menor latência e custo. Quanto ao controle do **AWS Budgets**, ele somente é entregue em ambientes de homologação reais da AWS. A configuração sugerida é de controle orçamentário limitando a US$ 5.00 por mês.
 
 
 
@@ -52,18 +52,19 @@ Modernizamos o fluxo de solicitação de exames e entrega segura de laudos em PD
 3. Informe o nome da pilha (medicloud-laudos) e um e-mail de notificação válido.
 4. Confirme a inscrição no e-mail enviado pelo **Amazon SNS**.
 5. Utilize as URLs exibidas na aba **Outputs** e o nome do bucket para testar e começar a utilizar.
+
 Dica: Você pode poupar testes mais técnicos usando o link da chave "FrontendWebsiteUrl" em Outputs, após subir a stack.
 
 
 
-##### **Notas da versão** - v0.21.1
+##### **Notas da versão** - v0.22.1
 
 
 
-* CORS com regras para PUT e GET no bucket LaudosBucket no S3.
-* Adição de um Front-end SPA para simular o lado do funcionário (Criação de solicitação e envio de laudos) e lado do cliente (Consulta de status e obtenção do laudo).
-* Solicitação de senha (Três últimos dígitos do CPF) do cliente para obter o laudo.
-* Template *medicloud-prodstack.yaml* removido para evitar inconsistências e redundâncias.
+* Separação de ambientes: ambiente dos funcionários permanece no SPA para criação de solicitações, consulta de registros e envio de laudos. Área do cliente isolada e separada do SPA para Consulta de status e obtenção do laudo mediante preenchimento de senha.
+* Validação do tipo de arquivo: O envio de laudos agora passa por validação, aceitando somente arquivos PDF.
+* O link dos laudos voltaram a ser temporários, com validade de 15 minutos após a validação da senha do paciente no ato da obtenção do laudo. Um novo link só é gerado se o cliente tentar obter o laudo após a expiração do último link temporário.
+
 ###### **— Correções de erros** 
-* "ValidationException" na função **fn-processar-laudo**: A lambda era disparada com a invocação de um objeto vazio na criação do diretório "laudos/" no S3, disparando o Lambda que, por sua vez, rejeitava a chave primpária por estar vazia.
+* Não houveram correções nessa atualização.
 

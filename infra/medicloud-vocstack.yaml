@@ -4,10 +4,10 @@ Description: 'MediCloud - Arquitetura Serverless (MVP AWS re/Start)'
 Parameters:
   NotificationEmail:
     Type: String
-    Description: 'E-mail que recebera as notificacoes do SNS com a Pre-signed URL do laudo'
+    Description: 'E-mail que receberá as notificações do SNS'
 
 Resources:
-  # 1. Tabela no DynamoDB (On-Demand + PITR para recuperacao)
+# Tabela do DynamoDB (On-Demand + PITR para recuperação)
   ExamesTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -27,7 +27,7 @@ Resources:
         - Key: Env
           Value: MVP
 
-  # 2. Topico SNS + Assinatura de E-mail
+# Tópico SNS + inscrição de E-mail
   LaudosTopic:
     Type: AWS::SNS::Topic
     Properties:
@@ -40,7 +40,7 @@ Resources:
       Protocol: email
       Endpoint: !Ref NotificationEmail
 
-  # 3. Lambdas (Python 3.12) usando a LabRole dinamica do Vocareum
+# Lambdas em Python 3.12 usando a LabRole dinâmica do Vocareum
   CriarSolicitacaoFunction:
     Type: AWS::Lambda::Function
     Properties:
@@ -73,38 +73,38 @@ Resources:
               cpf_digits = re.sub(r'\D', '', cpf_raw)
 
               if len(cpf_digits) < 3:
-                  return {
-                      'statusCode': 400,
-                      'headers': {'Content-Type': 'application/json'},
-                      'body': json.dumps({'erro': 'Informe um CPF valido (minimo 3 digitos para senha).'})
-                  }
+                return {
+                  'statusCode': 400,
+                  'headers': {'Content-Type': 'application/json'},
+                  'body': json.dumps({'erro': 'Informe um CPF valido (minimo 3 digitos para senha).'})
+                }
 
               protocolo = body.get('protocolo') or f"EX-{datetime.now().strftime('%Y%m%d')}-{str(uuid.uuid4())[:6].upper()}"
               criado_em = datetime.now(timezone.utc).isoformat()
 
               item = {
-                  'protocolo': protocolo,
-                  'paciente': paciente,
-                  'exame': exame,
-                  'cpf': cpf_digits,
-                  'status': 'EM ANALISE',
-                  'criado_em': criado_em
+                'protocolo': protocolo,
+                'paciente': paciente,
+                'exame': exame,
+                'cpf': cpf_digits,
+                'status': 'EM ANALISE',
+                'criado_em': criado_em
               }
               table.put_item(Item=item)
 
               return {
-                  'statusCode': 201,
-                  'headers': {'Content-Type': 'application/json'},
-                  'body': json.dumps({
-                      'mensagem': 'Solicitacao criada com sucesso',
-                      'dados': {
-                          'protocolo': protocolo,
-                          'paciente': paciente,
-                          'exame': exame,
-                          'status': 'EM ANALISE',
-                          'criado_em': criado_em
-                      }
-                  })
+                'statusCode': 201,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({
+                  'mensagem': 'Solicitacao criada com sucesso',
+                  'dados': {
+                    'protocolo': protocolo,
+                    'paciente': paciente,
+                    'exame': exame,
+                    'status': 'EM ANALISE',
+                    'criado_em': criado_em
+                  }
+                })
               }
             except Exception as e:
               return {
@@ -132,6 +132,7 @@ Resources:
           import re
           import boto3
           from boto3.dynamodb.conditions import Attr
+          from datetime import datetime, timezone, timedelta
 
           dynamodb = boto3.resource('dynamodb')
           table = dynamodb.Table(os.environ['TABLE_NAME'])
@@ -200,15 +201,37 @@ Resources:
                     'body': json.dumps({'erro': 'Senha invalida (use os 3 ultimos digitos do CPF).'})
                   }
                 if item.get('status') == 'DISPONIVEL' and item.get('arquivo_s3'):
-                  download_url = s3.generate_presigned_url(
-                    'get_object',
-                    Params={'Bucket': BUCKET_NAME, 'Key': item['arquivo_s3']},
-                    ExpiresIn=60
-                  )
+                  agora = datetime.now(timezone.utc)
+                  url_salva = item.get('laudo_url')
+                  expira_str = item.get('laudo_url_expira_em')
+                  link_valido = False
 
-              # Nao expoe o CPF na consulta publica do cliente
+                  if url_salva and expira_str:
+                    expira_dt = datetime.fromisoformat(expira_str)
+                    if agora < expira_dt:
+                      download_url = url_salva
+                      link_valido = True
+
+                  if not link_valido:
+                    expira_em = agora + timedelta(seconds=900)
+                    download_url = s3.generate_presigned_url(
+                      'get_object',
+                      Params={'Bucket': BUCKET_NAME, 'Key': item['arquivo_s3']},
+                      ExpiresIn=900
+                    )
+                    table.update_item(
+                      Key={'protocolo': item['protocolo']},
+                      UpdateExpression='SET laudo_url = :u, laudo_url_expira_em = :e',
+                      ExpressionAttributeValues={
+                        ':u': download_url,
+                        ':e': expira_em.isoformat()
+                      }
+                    )
+
               item_publico = dict(item)
               item_publico.pop('cpf', None)
+              item_publico.pop('laudo_url', None)
+              item_publico.pop('laudo_url_expira_em', None)
               if download_url:
                 item_publico['laudo_url'] = download_url
 
@@ -247,39 +270,49 @@ Resources:
           BUCKET_NAME = os.environ['BUCKET_NAME']
 
           def lambda_handler(event, context):
-              try:
-                  body = json.loads(event.get('body') or '{}')
-                  protocolo = body.get('protocolo', '').strip()
-                  pdf_base64 = body.get('pdf_base64', '')
+            try:
+              body = json.loads(event.get('body') or '{}')
+              protocolo = body.get('protocolo', '').strip()
+              pdf_base64 = body.get('pdf_base64', '')
 
-                  if not protocolo or not pdf_base64:
-                      return {
-                          'statusCode': 400,
-                          'headers': {'Content-Type': 'application/json'},
-                          'body': json.dumps({'erro': 'Protocolo e arquivo PDF sao obrigatorios.'})
-                      }
+              if not protocolo or not pdf_base64:
+                return {
+                  'statusCode': 400,
+                  'headers': {'Content-Type': 'application/json'},
+                  'body': json.dumps({'erro': 'Protocolo e arquivo PDF são obrigatorios.'})
+                }
 
-                  pdf_bytes = base64.b64decode(pdf_base64)
-                  key = f'laudos/{protocolo}.pdf'
+              pdf_bytes = base64.b64decode(pdf_base64)
 
-                  s3.put_object(
-                      Bucket=BUCKET_NAME,
-                      Key=key,
-                      Body=pdf_bytes,
-                      ContentType='application/pdf'
-                  )
+              # Validacao real do formato pelos magic bytes (%PDF-)
+              if not pdf_bytes.startswith(b'%PDF-'):
+                return {
+                  'statusCode': 400,
+                  'headers': {'Content-Type': 'application/json'},
+                  'body': json.dumps({
+                    'erro': 'Erro: Arquivo não suportado. São aceitos somente arquivos no formato PDF.'
+                  })
+                }
+              key = f'laudos/{protocolo}.pdf'
 
-                  return {
-                      'statusCode': 200,
-                      'headers': {'Content-Type': 'application/json'},
-                      'body': json.dumps({'mensagem': 'PDF enviado com sucesso', 'arquivo': key})
-                  }
-              except Exception as e:
-                  return {
-                      'statusCode': 500,
-                      'headers': {'Content-Type': 'application/json'},
-                      'body': json.dumps({'erro': str(e)})
-                  }
+              s3.put_object(
+                Bucket=BUCKET_NAME,
+                Key=key,
+                Body=pdf_bytes,
+                ContentType='application/pdf'
+              )
+
+              return {
+                'statusCode': 200,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({'mensagem': 'PDF enviado com sucesso', 'arquivo': key})
+              }
+            except Exception as e:
+              return {
+                'statusCode': 500,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({'erro': str(e)})
+              }
 
   UploadLaudoUrl:
     Type: AWS::Lambda::Url
@@ -335,46 +368,46 @@ Resources:
           FRONTEND_URL = os.environ['FRONTEND_URL'].rstrip('/')
 
           def lambda_handler(event, context):
-              for record in event.get('Records', []):
-                  key = urllib.parse.unquote_plus(record['s3']['object']['key'])
+            for record in event.get('Records', []):
+              key = urllib.parse.unquote_plus(record['s3']['object']['key'])
 
-                  # Ignora pastas vazias e arquivos que nao sejam PDF
-                  if key.endswith('/') or not key.lower().endswith('.pdf'):
-                      continue
+              # Ignora pastas vazias e arquivos que nao sejam PDF
+              if key.endswith('/') or not key.lower().endswith('.pdf'):
+                continue
 
-                  filename = key.split('/')[-1]
-                  protocolo = filename.rsplit('.', 1)[0]
-                  atualizado_em = datetime.now(timezone.utc).isoformat()
+              filename = key.split('/')[-1]
+              protocolo = filename.rsplit('.', 1)[0]
+              atualizado_em = datetime.now(timezone.utc).isoformat()
 
-                  table.update_item(
-                      Key={'protocolo': protocolo},
-                      UpdateExpression='SET #s = :status, arquivo_s3 = :key, atualizado_em = :data',
-                      ExpressionAttributeNames={'#s': 'status'},
-                      ExpressionAttributeValues={
-                          ':status': 'DISPONIVEL',
-                          ':key': key,
-                          ':data': atualizado_em
-                      }
-                  )
+              table.update_item(
+                Key={'protocolo': protocolo},
+                UpdateExpression='SET #s = :status, arquivo_s3 = :key, atualizado_em = :data',
+                ExpressionAttributeNames={'#s': 'status'},
+                ExpressionAttributeValues={
+                  ':status': 'DISPONIVEL',
+                  ':key': key,
+                  ':data': atualizado_em
+                }
+              )
 
-                  link_permanente = f"{FRONTEND_URL}/?protocolo={protocolo}"
-                  mensagem = (
-                      f"Ola!\n\n"
-                      f"O laudo referente ao protocolo {protocolo} ja esta disponivel.\n\n"
-                      f"Acesse pelo link abaixo (a senha sao os 3 ultimos digitos do CPF cadastrado):\n"
-                      f"{link_permanente}\n\n"
-                      f"Atenciosamente,\nEquipe MediCloud Laudos"
-                  )
+              link_permanente = f"{FRONTEND_URL}/cliente.html?protocolo={protocolo}"
+              mensagem = (
+                f"Olá!\n\n"
+                f"O laudo referente ao protocolo {protocolo} já está disponível.\n\n"
+                f"Acesse pelo link abaixo (a senha sao os 3 ultimos digitos do CPF cadastrado):\n"
+                f"{link_permanente}\n\n"
+                f"Atenciosamente,\nEquipe MediCloud Laudos"
+              )
 
-                  sns.publish(
-                      TopicArn=TOPIC_ARN,
-                      Subject=f"MediCloud: Laudo {protocolo} disponivel",
-                      Message=mensagem
-                  )
+              sns.publish(
+                TopicArn=TOPIC_ARN,
+                Subject=f"MediCloud: Laudo {protocolo} disponivel",
+                Message=mensagem
+              )
 
-              return {'statusCode': 200, 'body': json.dumps('Processado com sucesso')}
+            return {'statusCode': 200, 'body': json.dumps('Processado com sucesso')}
 
-  # 4. Permissao para o S3 invocar a Lambda
+# Permissão para o S3 invocar a Lambda
   S3InvokeLambdaPermission:
     Type: AWS::Lambda::Permission
     Properties:
@@ -384,7 +417,7 @@ Resources:
       SourceAccount: !Ref AWS::AccountId
       SourceArn: !Sub 'arn:aws:s3:::medicloud-laudos-${AWS::AccountId}-${AWS::Region}'
 
-  # 5. Bucket S3 Privado + Versionamento + Lifecycle + Gatilho
+# Bucket S3 Privado + Versionamento + Lifecycle + Gatilho
   LaudosBucket:
     Type: AWS::S3::Bucket
     DependsOn: S3InvokeLambdaPermission
@@ -432,7 +465,7 @@ Resources:
         - Key: Env
           Value: MVP
 
- # 6. Lambda Function URLs
+# Lambda Function URLs
   CriarSolicitacaoUrl:
     Type: AWS::Lambda::Url
     Properties:
@@ -483,7 +516,7 @@ Resources:
       Principal: '*'
       FunctionUrlAuthType: NONE
 
-# 7. Observabilidade: CloudWatch Dashboard e Alarme
+# Observabilidade: CloudWatch Dashboard e Alarme
   MediCloudDashboard:
     Type: AWS::CloudWatch::Dashboard
     Properties:
@@ -636,7 +669,6 @@ Resources:
                   <div id="menuDropdown" class="dropdown">
                     <button onclick="mostrarPagina('novo-registro')">Novo registro</button>
                     <button onclick="mostrarPagina('registros')">Registros</button>
-                    <button onclick="mostrarPagina('cliente')">Area do cliente</button>
                   </div>
                 </div>
               </div>
@@ -851,6 +883,13 @@ Resources:
               function onPdfSelected(event) {
                 const file = event.target.files[0];
                 if (!file || !protocoloUploadSelecionado) return;
+                const isPdfExt = file.name.toLowerCase().endsWith('.pdf');
+                const isPdfMime = file.type === 'application/pdf';
+                if (!isPdfExt || !isPdfMime) {
+                  statusEl.className = 'err';
+                  statusEl.textContent = 'Erro: Arquivo não suportado. São aceitos somente arquivos no formato PDF.';
+                  return;
+                }
 
                 const statusEl = document.getElementById('statusUpload');
                 statusEl.className = '';
@@ -903,7 +942,7 @@ Resources:
 
                   if (!resp.ok) {
                     statusEl.className = 'err';
-                    statusEl.textContent = data.erro || 'Registro nao encontrado.';
+                    statusEl.textContent = data.erro || 'Registro não encontrado.';
                     return;
                   }
 
@@ -913,6 +952,135 @@ Resources:
                   const botaoLaudo = isDisp
                     ? `<button class="btn-success" onclick="obterLaudo('${data.protocolo}')">Obter laudo</button>`
                     : '';
+
+                  cardEl.innerHTML = `
+                    <div class="card">
+                      <p><strong>Paciente:</strong> ${data.paciente || '-'}</p>
+                      <p><strong>Exame:</strong> ${data.exame || '-'}</p>
+                      <p><strong>Realizado em:</strong> ${formatarData(data.criado_em)}</p>
+                      <p><strong>Status:</strong> <span class="badge ${badgeClass}">${data.status}</span></p>
+                      ${botaoLaudo}
+                    </div>
+                  `;
+                } catch (err) {
+                  statusEl.className = 'err';
+                  statusEl.textContent = 'Erro: ' + err.message;
+                }
+              }
+
+              async function obterLaudo(protocolo) {
+                const senha = prompt('Digite os 3 últimos digitos do CPF cadastrado:');
+                if (!senha) return;
+
+                const statusEl = document.getElementById('statusCliente');
+                try {
+                  const url = CONSULTAR_URL.replace(/\/$/, '') + '/?protocolo=' + encodeURIComponent(protocolo) + '&senha=' + encodeURIComponent(senha.trim());
+                  const resp = await fetch(url);
+                  const data = await resp.json();
+                  if (!resp.ok) {
+                    statusEl.className = 'err';
+                    statusEl.textContent = data.erro || 'Senha inválida.';
+                    return;
+                  }
+                  if (data.laudo_url) {
+                    statusEl.className = 'ok';
+                    statusEl.textContent = 'Senha validada! Abrindo laudo...';
+                    window.open(data.laudo_url, '_blank');
+                  }
+                } catch (err) {
+                  statusEl.className = 'err';
+                  statusEl.textContent = 'Erro: ' + err.message;
+                }
+              }
+            </script>
+          </body>
+          </html>"""
+
+          CLIENTE_HTML = """<!DOCTYPE html>
+          <html lang="pt-BR">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>MediCloud Laudos — Area do Paciente</title>
+            <style>
+              body { font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 32px; }
+              .container { max-width: 680px; margin: auto; background: #1e293b; padding: 28px; border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.4); }
+              h1 { margin: 0 0 8px 0; color: #38bdf8; font-size: 26px; }
+              h2 { font-size: 18px; margin-top: 20px; border-bottom: 1px solid #334155; padding-bottom: 8px; }
+              label { display: block; margin-top: 12px; font-size: 14px; color: #cbd5e1; }
+              input { width: 100%; padding: 10px; margin-top: 4px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; box-sizing: border-box; }
+              button { margin-top: 16px; padding: 10px 18px; background: #0284c7; color: #fff; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; }
+              button:hover { background: #0369a1; }
+              button.btn-success { background: #16a34a; }
+              button.btn-success:hover { background: #15803d; }
+              .ok { color: #4ade80; font-weight: bold; }
+              .err { color: #f87171; font-weight: bold; }
+              .badge { padding: 3px 8px; border-radius: 12px; font-size: 12px; font-weight: bold; }
+              .badge-analise { background: #78350f; color: #fde68a; }
+              .badge-disp { background: #14532d; color: #86efac; }
+              .card { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 18px; margin-top: 18px; }
+              .card p { margin: 8px 0; }
+            </style>
+          </head>
+          <body>
+            <div class="container">
+              <h1>MediCloud Laudos</h1>
+              <h2>Consulta de Exame e Laudo</h2>
+              <label>Informe o Protocolo ou CPF</label>
+              <input id="buscaCliente" placeholder="Ex: EX-2026-250 ou 123.456.789-01" />
+              <button onclick="buscarCliente()">Buscar</button>
+              <p id="statusCliente"></p>
+              <div id="cardCliente"></div>
+            </div>
+
+            <script>
+              const CONSULTAR_URL = "__CONSULTAR_URL__";
+
+              function formatarData(iso) {
+                if (!iso) return '-';
+                const dt = new Date(iso);
+                return dt.toLocaleDateString('pt-BR') + ' ' + dt.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+              }
+
+              window.addEventListener('DOMContentLoaded', () => {
+                const params = new URLSearchParams(window.location.search);
+                const p = params.get('protocolo');
+                if (p) {
+                  document.getElementById('buscaCliente').value = p;
+                  buscarCliente();
+                }
+              });
+
+              async function buscarCliente() {
+                const termo = document.getElementById('buscaCliente').value.trim();
+                const statusEl = document.getElementById('statusCliente');
+                const cardEl = document.getElementById('cardCliente');
+                cardEl.innerHTML = '';
+
+                if (!termo) {
+                  statusEl.className = 'err';
+                  statusEl.textContent = 'Informe o protocolo ou CPF.';
+                  return;
+                }
+
+                statusEl.className = '';
+                statusEl.textContent = 'Buscando...';
+
+                try {
+                  const url = CONSULTAR_URL.replace(/\/$/, '') + '/?busca=' + encodeURIComponent(termo);
+                  const resp = await fetch(url);
+                  const data = await resp.json();
+
+                  if (!resp.ok) {
+                    statusEl.className = 'err';
+                    statusEl.textContent = data.erro || 'Registro nao encontrado.';
+                    return;
+                  }
+
+                  statusEl.textContent = '';
+                  const isDisp = data.status === 'DISPONIVEL';
+                  const badgeClass = isDisp ? 'badge-disp' : 'badge-analise';
+                  const botaoLaudo = isDisp ? `<button class="btn-success" onclick="obterLaudo('${data.protocolo}')">Obter laudo</button>` : '';
 
                   cardEl.innerHTML = `
                     <div class="card">
@@ -945,7 +1113,7 @@ Resources:
                   }
                   if (data.laudo_url) {
                     statusEl.className = 'ok';
-                    statusEl.textContent = 'Senha validada! Abrindo laudo...';
+                    statusEl.textContent = 'Senha validada! Abrindo laudo (link valido por 15 minutos)...';
                     window.open(data.laudo_url, '_blank');
                   }
                 } catch (err) {
@@ -958,25 +1126,32 @@ Resources:
           </html>"""
 
           def lambda_handler(event, context):
-              try:
-                  if event['RequestType'] in ['Create', 'Update']:
-                      s3 = boto3.client('s3')
-                      props = event['ResourceProperties']
-                      html = (
-                        HTML_TEMPLATE
-                        .replace('__CRIAR_URL__', props['CriarUrl'])
-                        .replace('__CONSULTAR_URL__', props['ConsultarUrl'])
-                        .replace('__UPLOAD_URL__', props['UploadUrl'])
-                      )
-                      s3.put_object(
-                          Bucket=props['BucketName'],
-                          Key='index.html',
-                          Body=html.encode('utf-8'),
-                          ContentType='text/html; charset=utf-8'
-                      )
-                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
-              except Exception as e:
-                  cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)})
+            try:
+              if event['RequestType'] in ['Create', 'Update']:
+                s3 = boto3.client('s3')
+                props = event['ResourceProperties']
+                html = (
+                  HTML_TEMPLATE
+                  .replace('__CRIAR_URL__', props['CriarUrl'])
+                  .replace('__CONSULTAR_URL__', props['ConsultarUrl'])
+                  .replace('__UPLOAD_URL__', props['UploadUrl'])
+                )
+                cliente_html = CLIENTE_HTML.replace('__CONSULTAR_URL__', props['ConsultarUrl'])
+                s3.put_object(
+                  Bucket=props['BucketName'],
+                  Key='cliente.html',
+                  Body=cliente_html.encode('utf-8'),
+                  ContentType='text/html; charset=utf-8'
+                )
+                s3.put_object(
+                  Bucket=props['BucketName'],
+                  Key='index.html',
+                  Body=html.encode('utf-8'),
+                  ContentType='text/html; charset=utf-8'
+                )
+              cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+            except Exception as e:
+              cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)})
 
   DeployFrontendResource:
     Type: Custom::DeployFrontend
@@ -1025,8 +1200,11 @@ Outputs:
     Description: 'Nome da tabela DynamoDB'
     Value: !Ref ExamesTable
   TopicArn:
-    Description: 'ARN do topico SNS'
+    Description: 'ARN do tópico SNS'
     Value: !Ref LaudosTopic
   FrontendWebsiteUrl:
-    Description: 'URL do site estatico do MediCloud Laudos no S3'
+    Description: 'URL do SPA para funcionários'
     Value: !GetAtt FrontendBucket.WebsiteURL
+  ClienteWebsiteUrl:
+    Description: 'URL isolada da área do paciente no S3'
+    Value: !Sub '${FrontendBucket.WebsiteURL}/cliente.html'
